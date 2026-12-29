@@ -173,6 +173,202 @@ class CheckpointReviewTests(unittest.TestCase):
             ["FAIL", "PASS"],
         )
 
+    def test_bool_in_an_integer_control_field_fails(self):
+        self.assertEqual(self.ctl["epoch"], 0)
+        ctl = {**self.ctl, "epoch": False}  # False == 0, so it equals the chain entry
+        code, result = self.review(ck={**self.ck, "control": ctl}, entry={**self.entry, "control": ctl})
+        self.assertEqual((code, result["result"]), (1, "FAIL"))
+        self.assertIn("control fields", result["problems"])
+
+    def test_checkpoint_that_is_not_a_dict_fails(self):
+        code, result = self.review(ck=["control", "model", "opt"])
+        self.assertEqual((code, result["result"]), (1, "FAIL"))
+        self.assertIn("checkpoint must be a dictionary", result["problems"])
+
+    def test_model_file_that_is_not_a_dict_fails(self):
+        torch.save(["not", "a", "state", "dict"], self.run / "base-model.pt")
+        write_chain(self.run, [{**self.entry, "kind": "base"}])
+        code, out = run_main(self.run)
+        result = json.loads(out)
+        self.assertEqual((code, result["result"]), (1, "FAIL"))
+        self.assertIn("model checkpoint must be a dictionary", result["problems"])
+
+    def rewrite_zip(self, rename):
+        """Save the honest checkpoint, then rewrite its member names with rename()."""
+        path = self.run / "ckpt-00000.pt"
+        torch.save(self.ck, path)
+        with zipfile.ZipFile(path) as z:
+            members = [(n, z.read(n)) for n in z.namelist()]
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in members:
+                z.writestr(rename(name), data)
+        write_chain(self.run, [self.entry])
+        code, out = run_main(self.run)
+        return code, json.loads(out)
+
+    def test_multiple_zip_prefixes_fail(self):
+        code, result = self.rewrite_zip(lambda n: "other/version" if n.endswith("/version") else n)
+        self.assertEqual((code, result["result"]), (1, "FAIL"))
+        self.assertTrue(any("exactly one prefix" in p for p in result["problems"]))
+
+    def test_missing_data_pkl_fails(self):
+        code, result = self.rewrite_zip(lambda n: n.replace("/data.pkl", "/byteorder.bak"))
+        self.assertEqual((code, result["result"]), (1, "FAIL"))
+        self.assertTrue(result["problems"])
+
+    def test_uncovered_checkpoint_fails(self):
+        torch.save(self.ck, self.run / "ckpt-00000.pt")
+        torch.save(self.ck, self.run / "ckpt-00001.pt")
+        write_chain(self.run, [self.entry])
+        code, out = run_main(self.run)
+        lines = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(code, 1)
+        uncovered = next((l for l in lines if l["file"] == "ckpt-00001.pt"), None)
+        self.assertIsNotNone(uncovered)
+        self.assertEqual(uncovered["result"], "FAIL")
+        self.assertIn("file not covered by any chain entry", uncovered["problems"])
+
+    def test_leftover_ckpt_tmp_fails(self):
+        torch.save(self.ck, self.run / "ckpt-00000.pt")
+        (self.run / "ckpt.tmp").write_bytes(b"leftover temporary data")
+        write_chain(self.run, [self.entry])
+        code, out = run_main(self.run)
+        lines = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(code, 1)
+        uncovered = next((l for l in lines if l["file"] == "ckpt.tmp"), None)
+        self.assertIsNotNone(uncovered)
+        self.assertEqual(uncovered["result"], "FAIL")
+        self.assertIn("file not covered by any chain entry", uncovered["problems"])
+
+    def test_uncovered_base_model_fails(self):
+        torch.save(self.ck, self.run / "ckpt-00000.pt")
+        torch.save(self.ck["model"], self.run / "base-model.pt")
+        write_chain(self.run, [self.entry])
+        code, out = run_main(self.run)
+        lines = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(code, 1)
+        uncovered = next((l for l in lines if l["file"] == "base-model.pt"), None)
+        self.assertIsNotNone(uncovered)
+        self.assertEqual(uncovered["result"], "FAIL")
+        self.assertIn("file not covered by any chain entry", uncovered["problems"])
+
+    def test_uncovered_conversation_model_fails(self):
+        torch.save(self.ck, self.run / "ckpt-00000.pt")
+        torch.save(self.ck["model"], self.run / "conversation-model.pt")
+        write_chain(self.run, [self.entry])
+        code, out = run_main(self.run)
+        lines = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(code, 1)
+        uncovered = next((l for l in lines if l["file"] == "conversation-model.pt"), None)
+        self.assertIsNotNone(uncovered)
+        self.assertEqual(uncovered["result"], "FAIL")
+        self.assertIn("file not covered by any chain entry", uncovered["problems"])
+
+    def test_uncovered_arbitrary_pt_file_fails(self):
+        torch.save(self.ck, self.run / "ckpt-00000.pt")
+        (self.run / "arbitrary.pt").write_bytes(b"not a valid checkpoint")
+        write_chain(self.run, [self.entry])
+        code, out = run_main(self.run)
+        lines = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(code, 1)
+        uncovered = next((l for l in lines if l["file"] == "arbitrary.pt"), None)
+        self.assertIsNotNone(uncovered)
+        self.assertEqual(uncovered["result"], "FAIL")
+        self.assertIn("file not covered by any chain entry", uncovered["problems"])
+
+    def test_uncovered_file_reported_even_if_checkpoint_validation_fails(self):
+        bad_ck = {**self.ck, "model": {k: v.clone() for k, v in self.ck["model"].items()}}
+        bad_ck["model"][next(iter(bad_ck["model"]))].add_(1.0)
+        torch.save(bad_ck, self.run / "ckpt-00000.pt")
+        (self.run / "arbitrary.pt").write_bytes(b"extra")
+        write_chain(self.run, [self.entry])
+        code, out = run_main(self.run)
+        lines = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(code, 1)
+        failed = next(r for r in lines if r["file"] == "ckpt-00000.pt")
+        self.assertIn("model differs from chain", failed["problems"])
+        uncovered = next((l for l in lines if l["file"] == "arbitrary.pt"), None)
+        self.assertIsNotNone(uncovered)
+        self.assertEqual(uncovered["result"], "FAIL")
+
+    def test_directory_with_valid_and_uncovered_files(self):
+        base_entry = {
+            **self.entry,
+            "index": 1,
+            "kind": "base",
+            "previous": hashlib.sha256(json.dumps(self.entry, sort_keys=True).encode()).hexdigest(),
+        }
+        torch.save(self.ck, self.run / "ckpt-00000.pt")
+        torch.save(self.ck["model"], self.run / "base-model.pt")
+        uncovered_ckpt = self.run / "ckpt-00002.pt"
+        torch.save(self.ck, uncovered_ckpt)
+        tmp_bytes = b"leftover temporary data"
+        (self.run / "ckpt.tmp").write_bytes(tmp_bytes)
+        write_chain(self.run, [self.entry, base_entry])
+
+        code, out = run_main(self.run)
+        lines = [json.loads(line) for line in out.splitlines()]
+        by_file = {r["file"]: r for r in lines}
+
+        self.assertEqual(code, 1)
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(set(by_file), {"ckpt-00000.pt", "base-model.pt", "ckpt-00002.pt", "ckpt.tmp"})
+        for valid_name in ("ckpt-00000.pt", "base-model.pt"):
+            self.assertEqual((by_file[valid_name]["result"], by_file[valid_name]["problems"]), ("PASS", []))
+
+        with uncovered_ckpt.open("rb") as fh:
+            ckpt_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+        self.assertEqual(by_file["ckpt-00002.pt"]["bytes"], uncovered_ckpt.stat().st_size)
+        self.assertEqual(by_file["ckpt-00002.pt"]["sha256"], ckpt_sha)
+        self.assertEqual(by_file["ckpt.tmp"]["bytes"], len(tmp_bytes))
+        self.assertEqual(by_file["ckpt.tmp"]["sha256"], hashlib.sha256(tmp_bytes).hexdigest())
+        for name in ("ckpt-00002.pt", "ckpt.tmp"):
+            self.assertEqual(by_file[name]["result"], "FAIL")
+            self.assertIn("file not covered by any chain entry", by_file[name]["problems"])
+
+    def test_leftover_model_tmp_files_fail(self):
+        for kind, model_name, tmp_name in (
+            ("base", "base-model.pt", "base-model.pt.tmp"),
+            ("final", "conversation-model.pt", "conversation-model.pt.tmp"),
+        ):
+            with self.subTest(tmp_name=tmp_name):
+                run = self.run / kind
+                run.mkdir()
+                entry = {**self.entry, "kind": kind}
+                torch.save(self.ck["model"], run / model_name)
+                tmp_bytes = b"interrupted model write"
+                (run / tmp_name).write_bytes(tmp_bytes)
+                write_chain(run, [entry])
+                code, out = run_main(run)
+                by_file = {r["file"]: r for r in (json.loads(line) for line in out.splitlines())}
+                self.assertEqual(code, 1)
+                self.assertEqual(set(by_file), {model_name, tmp_name})
+                self.assertEqual((by_file[model_name]["result"], by_file[model_name]["problems"]), ("PASS", []))
+                self.assertEqual(by_file[tmp_name]["result"], "FAIL")
+                self.assertEqual(by_file[tmp_name]["problems"], ["file not covered by any chain entry"])
+                self.assertEqual(by_file[tmp_name]["bytes"], len(tmp_bytes))
+                self.assertEqual(by_file[tmp_name]["sha256"], hashlib.sha256(tmp_bytes).hexdigest())
+
+    def test_recipe_json_passes_and_leftover_recipe_json_tmp_fails(self):
+        torch.save(self.ck, self.run / "ckpt-00000.pt")
+        (self.run / "recipe.json").write_text("{}", encoding="utf-8")
+        write_chain(self.run, [self.entry])
+        code, out = run_main(self.run)
+        self.assertEqual(code, 0)
+        self.assertEqual([json.loads(line)["file"] for line in out.splitlines()], ["ckpt-00000.pt"])
+
+        tmp_bytes = b'{"partial": true'
+        (self.run / "recipe.json.tmp").write_bytes(tmp_bytes)
+        code, out = run_main(self.run)
+        by_file = {r["file"]: r for r in (json.loads(line) for line in out.splitlines())}
+        self.assertEqual(code, 1)
+        self.assertEqual(set(by_file), {"ckpt-00000.pt", "recipe.json.tmp"})
+        self.assertEqual((by_file["ckpt-00000.pt"]["result"], by_file["ckpt-00000.pt"]["problems"]), ("PASS", []))
+        self.assertEqual(by_file["recipe.json.tmp"]["result"], "FAIL")
+        self.assertEqual(by_file["recipe.json.tmp"]["problems"], ["leftover temporary file"])
+        self.assertEqual(by_file["recipe.json.tmp"]["bytes"], len(tmp_bytes))
+        self.assertEqual(by_file["recipe.json.tmp"]["sha256"], hashlib.sha256(tmp_bytes).hexdigest())
+
 
 if __name__ == "__main__":
     unittest.main()
